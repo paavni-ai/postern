@@ -109,39 +109,152 @@ export function parseName(text, { loose = false } = {}) {
 // ---------- services ----------
 const GROUPS = [
   ['cut', 'haircut', 'trim', 'fade', 'buzz', 'crop', 'clipper', 'shave'],
-  ['colour', 'color', 'dye', 'tint', 'highlight', 'balayage', 'foil', 'toner', 'bleach', 'gray', 'grey'],
+  ['colour', 'color', 'dye', 'tint', 'highlight', 'balayage', 'foil', 'toner', 'bleach', 'gray', 'grey', 'ombre', 'root', 'regrowth'],
   ['beard', 'moustache', 'mustache', 'goatee', 'shave'],
   ['blow', 'blowdry', 'blowout', 'style', 'styling', 'updo', 'curl', 'straighten'],
-  ['treatment', 'keratin', 'condition', 'conditioning', 'smoothing', 'mask', 'repair'],
+  ['treatment', 'keratin', 'condition', 'conditioning', 'smoothing', 'mask', 'repair', 'spa', 'scalp'],
+  ['wax', 'waxing', 'hair removal', 'brazilian', 'hollywood', 'bikini'],
+  ['brow', 'eyebrow', 'lash', 'lashes', 'threading', 'thread'],
+  ['nail', 'manicure', 'pedicure', 'mani', 'pedi', 'gel', 'shellac', 'acrylic', 'polish'],
+  ['massage', 'facial', 'scrub', 'relaxation', 'body'],
   ['kid', 'child', 'children', 'junior', 'boy', 'girl'],
 ];
-const groupsOf = (word) => GROUPS.filter((g) => g.includes(stem(word)) || g.includes(word)).map((g) => g[0]);
+// Words customers use for a variant (hair length etc). Matched against variant names.
+const VARIANT_SYNONYMS = [
+  ['short', 'pixie', 'bob', 'chin', 'buzz'], ['medium', 'mid', 'shoulder', 'midlength', 'regular'], ['long', 'waist', 'past shoulder', 'extra'],
+  ['full', 'whole'], ['half', 'partial'],
+];
+
+/** Optimal-string-alignment distance (adjacent swaps count as one edit, so "hiarcut" ~ "haircut"). */
+export function editDistance(a, b) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const c = a[i - 1] === b[j - 1] ? 0 : 1;
+      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + c);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[a.length][b.length];
+}
+/** Same word, allowing a typo (1 edit for 5+ letters, 2 for 8+). */
+function typoWord(a, b) {
+  if (a === b) return true;
+  const n = Math.min(a.length, b.length);
+  if (n < 5) return false;
+  return editDistance(a, b) <= (n >= 8 ? 2 : 1);
+}
+/** `name` is the word on the menu, `typed` what the customer wrote: a typo of it, or a clear abbreviation ("pedi" -> pedicure). */
+export function closeWord(name, typed) {
+  if (typoWord(name, typed)) return true;
+  return typed.length >= 4 && name.length - typed.length <= 5 && name.startsWith(typed);
+}
+const groupsOf = (word) => {
+  const w = stem(word);
+  return GROUPS.filter((g) => g.some((x) => x === w || x === word || typoWord(x, w))).map((g) => g[0]);
+};
+
+function scoreName(words, text, name) {
+  const nameWords = contentTokens(name);
+  if (!nameWords.length) return 0;
+  const nameGroups = new Set(nameWords.flatMap(groupsOf));
+  let score = 0;
+  if (norm(text).includes(norm(name))) score += 10;
+  for (const w of words) {
+    const sw = stem(w);
+    if (nameWords.some((nw) => closeWord(nw, sw))) score += 4; // the customer used the service's own word (typos allowed)
+    else {
+      const hit = groupsOf(w).filter((g) => nameGroups.has(g));
+      if (hit.length) score += 2 + (hit.some((g) => nameWords.includes(g)) ? 1 : 0); // name literally contains the group head ("cut")
+    }
+  }
+  if (words.join('').includes(nameWords.join(''))) score += 2;
+  return score;
+}
+
+function pickBest(scored) {
+  scored = scored.filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
+  if (!scored.length) return { match: null, candidates: [] };
+  const top = scored[0].score;
+  const best = scored.filter((x) => x.score === top);
+  return { match: best.length === 1 && (top >= 3 || scored.length === 1) ? best[0].s : null, candidates: best.map((x) => x.s) };
+}
 
 /** Returns { match, candidates } - match is set only when exactly one service clearly fits. */
 export function matchService(text, services) {
   const words = tokens(text).filter((w) => !STOP.has(w));
   if (!words.length) return { match: null, candidates: [] };
-  const joined = words.join('');
-  const scored = services.map((s) => {
-    const nameWords = contentTokens(s.name);
-    const nameGroups = new Set(nameWords.flatMap(groupsOf));
+  return pickBest(services.map((s) => ({ s, score: scoreName(words, text, s.name) })));
+}
+
+/** Which of a service's variants does the text name? ("long hair", "shoulder length", "mid") */
+export function matchVariant(text, service) {
+  if (!service.variants?.length) return null;
+  const words = tokens(text).map(stem).concat(tokens(text));
+  const scored = service.variants.map((v) => {
+    const vw = tokens(v.name).map(stem);
     let score = 0;
-    if (norm(text).includes(norm(s.name))) score += 10;
     for (const w of words) {
-      const sw = stem(w);
-      if (nameWords.includes(sw)) score += 3;
-      else {
-        const hit = groupsOf(w).filter((g) => nameGroups.has(g));
-        if (hit.length) score += 2 + (hit.some((g) => nameWords.includes(g)) ? 1 : 0); // name literally contains the group head ("cut")
-      }
+      if (vw.some((x) => closeWord(x, w))) score += 3;
+      else for (const g of VARIANT_SYNONYMS) if (g.includes(w) && vw.some((x) => g.includes(x))) score += 2;
     }
-    if (joined.includes(nameWords.join('')) && nameWords.length) score += 2;
-    return { s, score };
+    return { v, score };
   }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score);
-  if (!scored.length) return { match: null, candidates: [] };
-  const top = scored[0].score;
-  const best = scored.filter((x) => x.score === top);
-  return { match: best.length === 1 && (top >= 3 || scored.length === 1) ? best[0].s : null, candidates: best.map((x) => x.s) };
+  if (!scored.length) return null;
+  return scored.length === 1 || scored[0].score > scored[1].score ? scored[0].v : null;
+}
+
+const JOINERS = /\s*(?:,|&|\+|\band\b|\bplus\b|\bwith a\b|\balso\b|\bthen\b)\s*/;
+/**
+ * Understand "arms and legs wax", "long haircut", "the full body bundle", "nails".
+ * -> { items: [{type, id, variant_id}], category, candidates }
+ *  - bundles win when the text clearly names one
+ *  - several services in one message are each picked up
+ */
+export function matchMenu(text, menu) {
+  const out = { items: [], category: null, candidates: [] };
+  const words = tokens(text).filter((w) => !STOP.has(w));
+  if (!words.length) return out;
+  // 1. a bundle the customer names
+  const bundle = pickBest(menu.bundles.map((b) => ({ s: b, score: scoreName(words, text, b.name) + (/\b(bundle|package|combo|deal)\b/.test(norm(text)) ? 1 : 0) })));
+  const bundleWanted = bundle.match && (norm(text).includes(norm(bundle.match.name)) || /\b(bundle|package|combo|deal)\b/.test(norm(text)));
+  if (bundleWanted) { out.items.push({ type: 'bundle', id: bundle.match.id, variant_id: null }); return out; }
+  // 2a. every service whose own distinguishing words all appear ("arms legs and underarms wax" -> three waxes).
+  //     Words shared by 3+ services ("cut", "wax") don't distinguish anything, so they are not required.
+  const textWords = tokens(text).map(stem);
+  const freq = new Map();
+  for (const sv of menu.services) for (const w of new Set(contentTokens(sv.name).filter((x) => x.length > 1))) freq.set(w, (freq.get(w) || 0) + 1);
+  const whole = menu.services.filter((sv) => {
+    const specific = [...new Set(contentTokens(sv.name).filter((x) => x.length > 1))].filter((w) => freq.get(w) < 3);
+    return specific.length > 0 && specific.every((w) => textWords.some((t) => closeWord(w, t)));
+  });
+  if (whole.length) {
+    out.items = whole.map((sv) => ({ type: 'service', id: sv.id, variant_id: matchVariant(text, sv)?.id ?? null }));
+    return out;
+  }
+  // 2b. services, one segment at a time ("arms and legs wax" -> "arms", "legs wax")
+  const segments = norm(text).split(JOINERS).filter((x) => contentTokens(x).length);
+  const seen = new Set();
+  const pushService = (svc, segText) => {
+    if (seen.has(svc.id)) return;
+    seen.add(svc.id);
+    out.items.push({ type: 'service', id: svc.id, variant_id: matchVariant(segText, svc)?.id ?? matchVariant(text, svc)?.id ?? null });
+  };
+  for (const seg of segments.length ? segments : [text]) {
+    let r = matchService(seg, menu.services);
+    // "arms and legs wax": the segment "arms" alone is ambiguous - borrow the rest of the message ("wax")
+    if (!r.match && segments.length > 1) r = matchService(`${seg} ${text}`, menu.services.filter((s) => r.candidates.includes(s)));
+    if (r.match) pushService(r.match, seg);
+    else for (const c of r.candidates) out.candidates.push(c);
+  }
+  if (out.items.length) { out.candidates = []; return out; }
+  // 3. a whole category ("what nails do you do")
+  const cat = pickBest(menu.categories.map((c) => ({ s: c, score: scoreName(words, text, c.name) }))).match;
+  if (cat) out.category = cat;
+  return out;
 }
 
 export function matchStaff(text, staff) {
@@ -158,7 +271,8 @@ export function detectIntent(text) {
   if (/\b(how much|price|prices|pricing|cost|costs|rates?|charge|fee|fees|cheap|expensive)\b/.test(t)) return 'price';
   if (/\b(open|opening|close|closing|closed|hours|what time|when are you|trading)\b/.test(t)) return 'hours';
   if (/\b(where|address|located|location|find you|directions|suburb|street)\b/.test(t)) return 'location';
-  if (/\b(services?|offer|menu|do you do|what do you)\b/.test(t)) return 'services';
+  if (/\b(deals?|specials?|discounts?|promos?|promotions?|bundles?|packages?|combos?|members?|memberships?|loyalty|vouchers?)\b/.test(t)) return 'deals';
+  if (/\b(services?|offer|menu|do you do|what do you|categories)\b/.test(t)) return 'services';
   if (/^(hi|hello|hey|hiya|howdy|g'?day|good (morning|afternoon|evening)|yo)\b/.test(t)) return 'greeting';
   if (/\b(thanks|thank you|thx|cheers|ta|appreciate)\b/.test(t)) return 'thanks';
   if (/\b(bye|goodbye|see ya|see you|that'?s all|nothing else)\b/.test(t)) return 'bye';

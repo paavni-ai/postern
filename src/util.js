@@ -68,3 +68,15 @@ export const DEFAULT_HOURS = {
   mon: null, tue: { open: '09:00', close: '17:00' }, wed: { open: '09:00', close: '17:00' }, thu: { open: '09:00', close: '19:00' },
   fri: { open: '09:00', close: '19:00' }, sat: { open: '09:00', close: '15:00' }, sun: null,
 };
+
+export const roundUp = (n, step) => Math.ceil(n / step) * step;
+
+/** "0412 345 678" -> "+61412345678" (country code without '+', default Australia). null if it can't be a phone number. */
+export function normalizePhone(raw, cc = '61') {
+  let d = String(raw || '').replace(/[^\d+]/g, '');
+  if (d.startsWith('+')) d = d.slice(1);
+  else if (d.startsWith('00')) d = d.slice(2);
+  else if (d.startsWith('0')) d = cc + d.slice(1);
+  else if (d.length <= 10 && !d.startsWith(cc)) d = cc + d;
+  return /^\d{9,15}$/.test(d) ? '+' + d : null;
+}

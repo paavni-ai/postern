@@ -65,6 +65,7 @@ form.addEventListener('submit', (e) => { e.preventDefault(); say(input.value); }
     $('sub').textContent = `${info.bot_name} · ${info.open_now ? 'Open now' : 'Closed — I can still help'}`;
     $('sub').classList.toggle('closed', !info.open_now);
     document.title = `Chat with ${info.business}`;
+    $('menulink').href = `/menu/${encodeURIComponent(slug)}`;
   } catch {
     $('chat').innerHTML = '<p style="padding:2rem;text-align:center">Sorry, this chat link isn’t valid.</p>'; return;
   }
@@ -73,4 +74,6 @@ form.addEventListener('submit', (e) => { e.preventDefault(); say(input.value); }
     if (r && !r.replies.length) { add('Welcome back! How can I help?', 'bot'); quick.replaceChildren(...['Book an appointment', 'Prices', 'Opening hours'].map((q) => { const b = document.createElement('button'); b.type = 'button'; b.textContent = q; b.addEventListener('click', () => say(q)); return b; })); return; }
   }
   busy = true; await show(await api('').catch(() => ({ replies: ['Hi! Sorry, I had trouble connecting.'], quick: [] }))); busy = false;
+  const q = new URLSearchParams(location.search).get('q'); // arriving from the menu page: "Book Hair Spa"
+  if (q) say(q.slice(0, 200));
 })();

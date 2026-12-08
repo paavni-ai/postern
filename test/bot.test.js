@@ -34,7 +34,7 @@ test('answers hours, prices, location and FAQs', () => {
   const log = chat(['what time are you open?', 'how much is a colour', 'where are you', 'is there parking?', 'do you take walk-ins']);
   assert.match(log[0].reply, /Tue.*9 am.*5 pm/);
   assert.match(log[0].reply, /closed Mon/);
-  assert.match(log[1].reply, /Colour is \$180/);
+  assert.match(log[1].reply, /Medium — \$180/);
   assert.match(log[2].reply, /12 High St/);
   assert.match(log[3].reply, /parking/i);
   assert.match(log[4].reply, /Walk-ins/);
@@ -63,18 +63,18 @@ test('one-shot message fills everything it can', () => {
 });
 
 test('never double-books: second customer is offered other times', () => {
-  chat(['book a colour tomorrow at 10am', 'Dev', '0400 111 222', 'yes']);
-  chat(['book a colour tomorrow at 10am', 'Eve', '0400 333 444', 'yes']); // only Jo does colour -> Jo is busy
+  chat(['book a medium colour tomorrow at 10am', 'Dev', '0400 111 222', 'yes']);
+  chat(['book a medium colour tomorrow at 10am', 'Eve', '0400 333 444', 'yes']); // only Jo does colour -> Jo is busy
   assert.equal(bookings().filter((b) => b.status === 'confirmed').length, 1, 'second colour at the same time is not booked yet');
-  const log = chat(['book a colour tomorrow at 10am']);
+  const log = chat(['book a medium colour tomorrow at 10am']);
   assert.match(log[0].reply, /isn't free|Closest/);
   assert.ok(log[0].quick.length > 0);
 });
 
 test('race: slot taken between offering and confirming', () => {
   const conv = { id: null, state: {}, customer_name: '', customer_phone: '' };
-  chat(['book a colour tomorrow at 10am', 'Dev', '0400 111 222'], { conv }); // awaiting confirm
-  chat(['book a colour tomorrow at 10am', 'Eve', '0400 333 444', 'yes']); // someone else books it first
+  chat(['book a medium colour tomorrow at 10am', 'Dev', '0400 111 222'], { conv }); // awaiting confirm
+  chat(['book a medium colour tomorrow at 10am', 'Eve', '0400 333 444', 'yes']); // someone else books it first
   const log = chat(['yes'], { conv });
   assert.match(log[0].reply, /just taken/);
   assert.equal(bookings().length, 1);
@@ -149,7 +149,7 @@ test('tone changes wording; greeting mentions being closed', () => {
 });
 
 test('no services configured: takes a message instead of failing', () => {
-  db.prepare('DELETE FROM services').run();
+  db.prepare('DELETE FROM services').run(); db.prepare('DELETE FROM bundles').run();
   const log = chat(['I want to book a haircut']);
   assert.match(log[0].reply, /name/i);
 });

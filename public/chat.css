@@ -31,3 +31,6 @@ body { font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 .foot a { color: inherit; }
 @media (min-width: 700px) { body { padding: 1.5rem 0; } .chat { height: calc(100% - 0px); border-radius: 18px; overflow: hidden; } }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; scroll-behavior: auto !important; } }
+
+.menulink { margin-left: auto; flex: none; color: var(--on-brand); font-size: 13px; font-weight: 700; text-decoration: none; padding: .35rem .7rem; border: 1px solid rgba(255,255,255,.4); border-radius: 99px; white-space: nowrap; }
+.menulink:hover { background: rgba(255,255,255,.15); }

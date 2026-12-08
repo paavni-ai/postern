@@ -6,11 +6,13 @@ import {
   COOKIE, cookieHeader, createLimiter, createSession, destroySession, fakeVerify, getSessionUser,
   hashPassword, parseCookies, validateEmail, validatePassword, verifyPassword,
 } from './auth.js';
-import { HttpError, addDays, isValidDate, isValidTime, nowIn, toMin } from './util.js';
+import { HttpError, addDays, isValidDate, isValidTime, normalizePhone, nowIn, toMin } from './util.js';
 import { eligibleStaff, freeSlots, isOpenNow, parseHours } from './availability.js';
 import {
-  bookingsOn, cancelBooking, createBooking, getBiz, getBizBySlug, getFaqs, getServices, getStaff, staffMapping,
+  bookingsOn, cancelBooking, createBooking, getBiz, getBizBySlug, getFaqs, getStaff, quote, staffMapping,
 } from './store.js';
+import { bundleSavings, describeSpecial, durationRange, loadMenu, priceRange, specialRuns } from './pricing.js';
+import { getProvider, processDue } from './sms.js';
 import { greeting, handleMessage } from './bot.js';
 import { dashboard } from './insights.js';
 import { addDefaultFaqs, addSampleSalon, defaultHoursJson, makeSlug } from './seed.js';
@@ -52,8 +54,8 @@ function validTz(tz) {
   try { new Intl.DateTimeFormat('en-AU', { timeZone: tz }); return tz; } catch { throw new HttpError(400, 'Unknown time zone.'); }
 }
 
-const PROFILE_COLS = ['id', 'email', 'name', 'is_admin', 'business', 'slug', 'phone', 'address', 'timezone', 'currency', 'hours', 'bot_name', 'greeting', 'tone', 'brand_color', 'min_notice_hours', 'max_days_ahead', 'slot_step_min', 'cancel_hours', 'cancel_policy'];
-const profile = (u) => { const o = {}; for (const c of PROFILE_COLS) o[c] = u[c]; o.is_admin = !!u.is_admin; o.hours = parseHours(u.hours); return o; };
+const PROFILE_COLS = ['id', 'email', 'name', 'is_admin', 'business', 'slug', 'phone', 'address', 'timezone', 'currency', 'hours', 'bot_name', 'greeting', 'tone', 'brand_color', 'min_notice_hours', 'max_days_ahead', 'slot_step_min', 'cancel_hours', 'cancel_policy', 'country_code', 'sms_enabled', 'sms_sender', 'reminder_enabled', 'reminder_time'];
+const profile = (u) => { const o = {}; for (const c of PROFILE_COLS) o[c] = u[c]; o.is_admin = !!u.is_admin; o.sms_enabled = !!u.sms_enabled; o.reminder_enabled = !!u.reminder_enabled; o.hours = parseHours(u.hours); return o; };
 
 export function createApp(db, { publicDir = resolve('public'), limits = {} } = {}) {
   const routes = [];
@@ -121,6 +123,12 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
       str(b.bot_name, 30, { required: true, label: 'Assistant name' }), str(b.greeting, 300, { label: 'Greeting' }), tone, color,
       int(b.min_notice_hours ?? u.min_notice_hours, 0, 168, 'Minimum notice'), int(b.max_days_ahead ?? u.max_days_ahead, 1, 365, 'Booking window'), step,
       int(b.cancel_hours ?? u.cancel_hours, 0, 168, 'Cancellation window'), str(b.cancel_policy, 400, { label: 'Cancellation policy' }), u.id);
+    const cc = String(b.country_code ?? u.country_code).replace(/\D/g, '');
+    if (!/^\d{1,3}$/.test(cc)) throw new HttpError(400, 'Country calling code must be 1-3 digits (Australia is 61).');
+    const rt = b.reminder_time ?? u.reminder_time;
+    if (!isValidTime(rt)) throw new HttpError(400, 'Reminder time must be HH:MM.');
+    db.prepare('UPDATE users SET country_code = ?, sms_enabled = ?, sms_sender = ?, reminder_enabled = ?, reminder_time = ? WHERE id = ?').run(
+      cc, (b.sms_enabled ?? !!u.sms_enabled) ? 1 : 0, str(b.sms_sender ?? u.sms_sender, 11, { label: 'Text sender name' }).replace(/[^A-Za-z0-9 ]/g, ''), (b.reminder_enabled ?? !!u.reminder_enabled) ? 1 : 0, rt, u.id);
     return { user: profile(getBiz(db, u.id)) };
   });
 
@@ -182,19 +190,121 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
   });
 
   // ======================= services / staff / FAQs =======================
-  route('GET', '/api/services', (ctx) => ({ services: getServices(db, ctx.user.id, false) }));
-  const serviceFields = (b) => [str(b.name, 80, { required: true, label: 'Service name' }), int(b.duration_min, 5, 600, 'Duration (minutes)'), int(b.price_cents, 0, 10_000_000, 'Price'), b.active === false ? 0 : 1];
-  route('POST', '/api/services', (ctx) => {
-    const r = db.prepare('INSERT INTO services (user_id, name, duration_min, price_cents, active) VALUES (?, ?, ?, ?, ?)').run(ctx.user.id, ...serviceFields(ctx.body));
-    ctx.status = 201;
-    return { service: db.prepare('SELECT * FROM services WHERE id = ?').get(r.lastInsertRowid) };
+  // ----- menu: categories, services (+ variants), bundles, specials, memberships -----
+  const money = (c) => `$${(c / 100).toFixed(2).replace(/\.00$/, '')}`;
+  route('GET', '/api/menu', (ctx) => ({ ...loadMenu(db, ctx.user.id, { all: true }), now: nowIn(ctx.user.timezone) }));
+  route('GET', '/api/services', (ctx) => ({ services: loadMenu(db, ctx.user.id, { all: true }).services }));
+  const menuView = (ctx) => ({ ...loadMenu(db, ctx.user.id, { all: true }), now: nowIn(ctx.user.timezone) });
+
+  route('POST', '/api/categories', (ctx) => {
+    const pos = db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS n FROM categories WHERE user_id = ?').get(ctx.user.id).n;
+    db.prepare('INSERT INTO categories (user_id, name, position) VALUES (?, ?, ?)').run(ctx.user.id, str(ctx.body.name, 60, { required: true, label: 'Category name' }), pos);
+    ctx.status = 201; return menuView(ctx);
   });
-  route('PUT', '/api/services/:id', (ctx) => {
-    const s = own('services', ctx.user.id, ctx.params.id);
-    db.prepare('UPDATE services SET name = ?, duration_min = ?, price_cents = ?, active = ? WHERE id = ?').run(...serviceFields(ctx.body), s.id);
-    return { service: db.prepare('SELECT * FROM services WHERE id = ?').get(s.id) };
+  route('PUT', '/api/categories/:id', (ctx) => {
+    const c = own('categories', ctx.user.id, ctx.params.id);
+    db.prepare('UPDATE categories SET name = ?, position = ? WHERE id = ?').run(str(ctx.body.name, 60, { required: true, label: 'Category name' }), int(ctx.body.position ?? c.position, 0, 999, 'Position'), c.id);
+    return menuView(ctx);
   });
-  route('DELETE', '/api/services/:id', (ctx) => { const s = own('services', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM services WHERE id = ?').run(s.id); return { ok: true }; });
+  route('DELETE', '/api/categories/:id', (ctx) => { const c = own('categories', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM categories WHERE id = ?').run(c.id); return menuView(ctx); });
+
+  function serviceInput(userId, b) {
+    const variants = Array.isArray(b.variants) ? b.variants.slice(0, 12).map((v, i) => ({
+      id: v.id ? Number(v.id) : null, name: str(v.name, 40, { required: true, label: 'Option name' }),
+      duration_min: int(v.duration_min, 5, 600, 'Option duration (minutes)'), price_cents: int(v.price_cents, 0, 10_000_000, 'Option price'), position: i,
+    })) : [];
+    const dur = variants.length ? Math.min(...variants.map((v) => v.duration_min)) : int(b.duration_min, 5, 600, 'Duration (minutes)');
+    const price = variants.length ? Math.min(...variants.map((v) => v.price_cents)) : int(b.price_cents, 0, 10_000_000, 'Price');
+    return {
+      name: str(b.name, 80, { required: true, label: 'Service name' }), description: str(b.description, 300, { label: 'Description' }),
+      category_id: b.category_id ? own('categories', userId, b.category_id).id : null, dur, price, active: b.active === false ? 0 : 1, variants,
+    };
+  }
+  function saveVariants(serviceId, variants) {
+    const have = new Set(db.prepare('SELECT id FROM service_variants WHERE service_id = ?').all(serviceId).map((r) => r.id));
+    const keep = new Set();
+    for (const v of variants) {
+      if (v.id && have.has(v.id)) { db.prepare('UPDATE service_variants SET name = ?, duration_min = ?, price_cents = ?, position = ? WHERE id = ?').run(v.name, v.duration_min, v.price_cents, v.position, v.id); keep.add(v.id); }
+      else keep.add(Number(db.prepare('INSERT INTO service_variants (service_id, name, duration_min, price_cents, position) VALUES (?, ?, ?, ?, ?)').run(serviceId, v.name, v.duration_min, v.price_cents, v.position).lastInsertRowid));
+    }
+    for (const id of have) if (!keep.has(id)) db.prepare('DELETE FROM service_variants WHERE id = ?').run(id);
+  }
+  route('POST', '/api/services', (ctx) => tx(db, () => {
+    const x = serviceInput(ctx.user.id, ctx.body);
+    const r = db.prepare('INSERT INTO services (user_id, category_id, name, description, duration_min, price_cents, active) VALUES (?, ?, ?, ?, ?, ?, ?)').run(ctx.user.id, x.category_id, x.name, x.description, x.dur, x.price, x.active);
+    saveVariants(Number(r.lastInsertRowid), x.variants);
+    ctx.status = 201; return menuView(ctx);
+  }));
+  route('PUT', '/api/services/:id', (ctx) => tx(db, () => {
+    const sv = own('services', ctx.user.id, ctx.params.id);
+    const x = serviceInput(ctx.user.id, ctx.body);
+    db.prepare('UPDATE services SET category_id = ?, name = ?, description = ?, duration_min = ?, price_cents = ?, active = ? WHERE id = ?').run(x.category_id, x.name, x.description, x.dur, x.price, x.active, sv.id);
+    saveVariants(sv.id, x.variants);
+    return menuView(ctx);
+  }));
+  route('DELETE', '/api/services/:id', (ctx) => { const sv = own('services', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM services WHERE id = ?').run(sv.id); return menuView(ctx); });
+
+  function bundleInput(userId, b) {
+    const ids = [...new Set((Array.isArray(b.service_ids) ? b.service_ids : []).map(Number))];
+    if (ids.length < 2) throw new HttpError(400, 'A bundle needs at least two services.');
+    ids.forEach((sid) => own('services', userId, sid));
+    return { name: str(b.name, 80, { required: true, label: 'Bundle name' }), description: str(b.description, 300, { label: 'Description' }), price: int(b.price_cents, 0, 10_000_000, 'Bundle price'), dur: int(b.duration_min, 5, 600, 'Bundle duration (minutes)'), active: b.active === false ? 0 : 1, ids };
+  }
+  const saveBundleItems = (bundleId, ids) => { db.prepare('DELETE FROM bundle_items WHERE bundle_id = ?').run(bundleId); for (const sid of ids) db.prepare('INSERT INTO bundle_items (bundle_id, service_id) VALUES (?, ?)').run(bundleId, sid); };
+  route('POST', '/api/bundles', (ctx) => tx(db, () => {
+    const x = bundleInput(ctx.user.id, ctx.body);
+    const r = db.prepare('INSERT INTO bundles (user_id, name, description, price_cents, duration_min, active) VALUES (?, ?, ?, ?, ?, ?)').run(ctx.user.id, x.name, x.description, x.price, x.dur, x.active);
+    saveBundleItems(Number(r.lastInsertRowid), x.ids);
+    ctx.status = 201; return menuView(ctx);
+  }));
+  route('PUT', '/api/bundles/:id', (ctx) => tx(db, () => {
+    const bd = own('bundles', ctx.user.id, ctx.params.id), x = bundleInput(ctx.user.id, ctx.body);
+    db.prepare('UPDATE bundles SET name = ?, description = ?, price_cents = ?, duration_min = ?, active = ? WHERE id = ?').run(x.name, x.description, x.price, x.dur, x.active, bd.id);
+    saveBundleItems(bd.id, x.ids);
+    return menuView(ctx);
+  }));
+  route('DELETE', '/api/bundles/:id', (ctx) => { const bd = own('bundles', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM bundles WHERE id = ?').run(bd.id); return menuView(ctx); });
+
+  function specialInput(userId, b) {
+    const kind = b.kind === 'fixed' ? 'fixed' : 'percent';
+    const value = kind === 'percent' ? int(b.value, 1, 100, 'Discount (%)') : int(b.value, 1, 10_000_000, 'Discount amount');
+    const applies = ['all', 'category', 'service', 'bundle'].includes(b.applies_to) ? b.applies_to : 'all';
+    let target = null;
+    if (applies === 'category') target = own('categories', userId, b.target_id).id;
+    if (applies === 'service') target = own('services', userId, b.target_id).id;
+    if (applies === 'bundle' && b.target_id) target = own('bundles', userId, b.target_id).id;
+    const starts = b.starts_on ? dateOf(b.starts_on, 'Start date') : null, ends = b.ends_on ? dateOf(b.ends_on, 'End date') : null;
+    if (starts && ends && starts > ends) throw new HttpError(400, 'The end date must be after the start date.');
+    const wd = (Array.isArray(b.weekdays) ? b.weekdays : String(b.weekdays || '').split(',')).map((d) => String(d).trim()).filter(Boolean);
+    if (wd.some((d) => !DAY_KEYS.includes(d))) throw new HttpError(400, 'Unknown weekday.');
+    return [str(b.name, 80, { required: true, label: 'Special name' }), str(b.description, 300, { label: 'Description' }), kind, value, applies, target, starts, ends, [...new Set(wd)].join(','), b.members_only ? 1 : 0, b.active === false ? 0 : 1];
+  }
+  route('POST', '/api/specials', (ctx) => {
+    db.prepare('INSERT INTO specials (user_id, name, description, kind, value, applies_to, target_id, starts_on, ends_on, weekdays, members_only, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(ctx.user.id, ...specialInput(ctx.user.id, ctx.body));
+    ctx.status = 201; return menuView(ctx);
+  });
+  route('PUT', '/api/specials/:id', (ctx) => {
+    const sp = own('specials', ctx.user.id, ctx.params.id);
+    db.prepare('UPDATE specials SET name = ?, description = ?, kind = ?, value = ?, applies_to = ?, target_id = ?, starts_on = ?, ends_on = ?, weekdays = ?, members_only = ?, active = ? WHERE id = ?').run(...specialInput(ctx.user.id, ctx.body), sp.id);
+    return menuView(ctx);
+  });
+  route('DELETE', '/api/specials/:id', (ctx) => { const sp = own('specials', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM specials WHERE id = ?').run(sp.id); return menuView(ctx); });
+
+  const planInput = (b) => [str(b.name, 60, { required: true, label: 'Plan name' }), str(b.description, 300, { label: 'Description' }), int(b.price_cents ?? 0, 0, 1_000_000, 'Monthly price'), int(b.discount_pct, 0, 100, 'Discount (%)'), b.active === false ? 0 : 1];
+  route('POST', '/api/plans', (ctx) => { db.prepare('INSERT INTO membership_plans (user_id, name, description, price_cents, discount_pct, active) VALUES (?, ?, ?, ?, ?, ?)').run(ctx.user.id, ...planInput(ctx.body)); ctx.status = 201; return menuView(ctx); });
+  route('PUT', '/api/plans/:id', (ctx) => { const p = own('membership_plans', ctx.user.id, ctx.params.id); db.prepare('UPDATE membership_plans SET name = ?, description = ?, price_cents = ?, discount_pct = ?, active = ? WHERE id = ?').run(...planInput(ctx.body), p.id); return menuView(ctx); });
+  route('DELETE', '/api/plans/:id', (ctx) => { const p = own('membership_plans', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM membership_plans WHERE id = ?').run(p.id); return menuView(ctx); });
+
+  const memberList = (userId) => db.prepare(`SELECT m.*, p.name AS plan_name FROM members m JOIN membership_plans p ON p.id = m.plan_id WHERE m.user_id = ? ORDER BY m.active DESC, m.name COLLATE NOCASE`).all(userId).map((m) => ({ ...m, active: !!m.active }));
+  const memberInput = (userId, b) => {
+    const phone = str(b.phone, 40, { required: true, label: 'Phone' });
+    if (phone.replace(/\D/g, '').length < 8) throw new HttpError(400, 'Enter the member\'s mobile number.');
+    return [own('membership_plans', userId, b.plan_id).id, str(b.name, 80, { required: true, label: 'Member name' }), phone, b.active === false ? 0 : 1];
+  };
+  route('GET', '/api/members', (ctx) => ({ members: memberList(ctx.user.id) }));
+  route('POST', '/api/members', (ctx) => { db.prepare('INSERT INTO members (user_id, plan_id, name, phone, active) VALUES (?, ?, ?, ?, ?)').run(ctx.user.id, ...memberInput(ctx.user.id, ctx.body)); ctx.status = 201; return { members: memberList(ctx.user.id) }; });
+  route('PUT', '/api/members/:id', (ctx) => { const m = own('members', ctx.user.id, ctx.params.id); db.prepare('UPDATE members SET plan_id = ?, name = ?, phone = ?, active = ? WHERE id = ?').run(...memberInput(ctx.user.id, ctx.body), m.id); return { members: memberList(ctx.user.id) }; });
+  route('DELETE', '/api/members/:id', (ctx) => { const m = own('members', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM members WHERE id = ?').run(m.id); return { members: memberList(ctx.user.id) }; });
 
   const staffView = (userId) => {
     const map = staffMapping(db, userId);
@@ -237,7 +347,7 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
   route('DELETE', '/api/faqs/:id', (ctx) => { const f = own('faqs', ctx.user.id, ctx.params.id); db.prepare('DELETE FROM faqs WHERE id = ?').run(f.id); return { ok: true }; });
 
   route('POST', '/api/sample', (ctx) => {
-    if (db.prepare('SELECT 1 FROM services WHERE user_id = ?').get(ctx.user.id)) throw new HttpError(409, 'Sample services can only be added when you have no services yet.');
+    if (db.prepare('SELECT 1 FROM services WHERE user_id = ?').get(ctx.user.id) || db.prepare('SELECT 1 FROM staff WHERE user_id = ?').get(ctx.user.id)) throw new HttpError(409, 'Sample data can only be added to an empty menu and team.');
     ctx.status = 201;
     return addSampleSalon(db, ctx.user.id);
   });
@@ -247,25 +357,31 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
     const now = nowIn(ctx.user.timezone);
     const from = ctx.query.get('from') ? dateOf(ctx.query.get('from'), 'From') : now.date;
     const to = ctx.query.get('to') ? dateOf(ctx.query.get('to'), 'To') : addDays(from, 14);
-    return { now, bookings: db.prepare('SELECT * FROM bookings WHERE user_id = ? AND date >= ? AND date <= ? ORDER BY date, start_min').all(ctx.user.id, from, to) };
+    const rows = db.prepare('SELECT * FROM bookings WHERE user_id = ? AND date >= ? AND date <= ? ORDER BY date, start_min').all(ctx.user.id, from, to);
+    const items = rows.length ? db.prepare(`SELECT * FROM booking_items WHERE booking_id IN (${rows.map(() => '?').join(',')}) ORDER BY id`).all(...rows.map((r) => r.id)) : [];
+    return { now, bookings: rows.map((r) => ({ ...r, items: items.filter((i) => i.booking_id === r.id) })) };
   });
 
-  route('GET', '/api/availability', (ctx) => {
-    const svc = own('services', ctx.user.id, ctx.query.get('service_id'));
-    const date = dateOf(ctx.query.get('date'));
-    const pref = ctx.query.get('staff_id') ? Number(ctx.query.get('staff_id')) : null;
-    const people = eligibleStaff(getStaff(db, ctx.user.id), staffMapping(db, ctx.user.id), svc, pref);
-    const slots = freeSlots({ biz: ctx.user, service: svc, date, staff: people, dayBookings: bookingsOn(db, ctx.user.id, date), now: nowIn(ctx.user.timezone), preferId: pref, ignoreRules: ctx.query.get('all') === '1' });
-    return { slots: slots.map((s) => ({ time: s.time, staff_id: s.staff.id, staff_name: s.staff.name })) };
+  // A basket is [{ type: 'service' | 'bundle', id, variant_id? }]. `service_id` (+ variant_id) is accepted for a single service.
+  const itemsOf = (b) => (Array.isArray(b.items) ? b.items : b.service_id ? [{ type: 'service', id: b.service_id, variant_id: b.variant_id }] : []);
+  route('POST', '/api/quote', (ctx) => ({ quote: quote(db, ctx.user, itemsOf(ctx.body), { date: ctx.body.date ? dateOf(ctx.body.date) : undefined, phone: str(ctx.body.phone, 40) }) }));
+
+  route('POST', '/api/availability', (ctx) => {
+    const date = dateOf(ctx.body.date);
+    const priced = quote(db, ctx.user, itemsOf(ctx.body), { date });
+    const pref = ctx.body.staff_id ? Number(ctx.body.staff_id) : null;
+    const people = eligibleStaff(getStaff(db, ctx.user.id), staffMapping(db, ctx.user.id), priced.service_ids, pref);
+    const slots = freeSlots({ biz: ctx.user, service: { duration_min: priced.duration_min }, date, staff: people, dayBookings: bookingsOn(db, ctx.user.id, date), now: nowIn(ctx.user.timezone), preferId: pref, ignoreRules: ctx.body.all === true });
+    return { slots: slots.map((x) => ({ time: x.time, staff_id: x.staff.id, staff_name: x.staff.name })), duration_min: priced.duration_min };
   });
 
   route('POST', '/api/bookings', (ctx) => {
-    const svc = own('services', ctx.user.id, ctx.body.service_id);
     const date = dateOf(ctx.body.date);
     if (!isValidTime(ctx.body.time)) throw new HttpError(400, 'Time must be HH:MM.');
     const staffId = ctx.body.staff_id ? own('staff', ctx.user.id, ctx.body.staff_id).id : null;
     try {
-      const b = createBooking(db, ctx.user, { service: svc, staffId, date, time: ctx.body.time, name: str(ctx.body.name, 80, { required: true, label: 'Customer name' }), phone: str(ctx.body.phone, 40, { label: 'Phone' }), source: 'manual', now: nowIn(ctx.user.timezone), force: ctx.body.force === true });
+      const b = createBooking(db, ctx.user, { items: itemsOf(ctx.body), staffId, date, time: ctx.body.time, name: str(ctx.body.name, 80, { required: true, label: 'Customer name' }), phone: str(ctx.body.phone, 40, { label: 'Phone' }), source: 'manual', now: nowIn(ctx.user.timezone), force: ctx.body.force === true });
+      kickTexts(ctx.user.id);
       ctx.status = 201;
       return { booking: b };
     } catch (e) {
@@ -278,9 +394,26 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
     const b = own('bookings', ctx.user.id, ctx.params.id);
     const status = ctx.body.status;
     if (!['confirmed', 'completed', 'no_show', 'cancelled'].includes(status)) throw new HttpError(400, 'Unknown status.');
-    if (status === 'cancelled' && b.status !== 'cancelled') cancelBooking(db, ctx.user, b, nowIn(ctx.user.timezone));
+    if (status === 'cancelled' && b.status !== 'cancelled') { cancelBooking(db, ctx.user, b, nowIn(ctx.user.timezone)); kickTexts(ctx.user.id); }
     else db.prepare('UPDATE bookings SET status = ? WHERE id = ?').run(status, b.id);
     return { booking: db.prepare('SELECT * FROM bookings WHERE id = ?').get(b.id) };
+  });
+
+  // ======================= texts (confirmations + reminders) =======================
+  const kickTexts = (userId) => { processDue(db, { userId }).catch((e) => console.error('SMS:', e.message)); };
+  route('GET', '/api/outbox', (ctx) => ({
+    provider: getProvider().name,
+    messages: db.prepare(`SELECT o.id, o.kind, o.to_phone, o.body, o.status, o.error, o.due_date, o.due_min, o.sent_at, o.created_at, b.code FROM outbox o LEFT JOIN bookings b ON b.id = o.booking_id
+      WHERE o.user_id = ? ORDER BY o.id DESC LIMIT 100`).all(ctx.user.id),
+  }));
+  route('POST', '/api/outbox/process', async (ctx) => ({ ...(await processDue(db, { userId: ctx.user.id })), provider: getProvider().name }));
+  route('POST', '/api/outbox/test', async (ctx) => {
+    const to = normalizePhone(str(ctx.body.phone, 40, { required: true, label: 'Phone' }), ctx.user.country_code);
+    if (!to) throw new HttpError(400, 'That does not look like a mobile number.');
+    if (db.prepare("SELECT COUNT(*) AS n FROM outbox WHERE user_id = ? AND booking_id IS NULL AND created_at >= datetime('now', '-1 hour')").get(ctx.user.id).n >= 5) throw new HttpError(429, 'Test text limit reached. Try again later.');
+    const now = nowIn(ctx.user.timezone);
+    db.prepare("INSERT INTO outbox (user_id, kind, to_phone, body, due_date, due_min) VALUES (?, 'confirmation', ?, ?, ?, ?)").run(ctx.user.id, to, `Test message from ${ctx.user.business}: texts are working.`, now.date, now.minutes);
+    return { ...(await processDue(db, { userId: ctx.user.id })), provider: getProvider().name };
   });
 
   // ======================= inbox =======================
@@ -306,6 +439,21 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
     const biz = getBizBySlug(db, ctx.params.slug);
     if (!biz) throw new HttpError(404, 'This salon could not be found.');
     return { business: biz.business, bot_name: biz.bot_name, brand_color: biz.brand_color, open_now: isOpenNow(biz, nowIn(biz.timezone)) };
+  }, { auth: false });
+
+  route('GET', '/api/public/:slug/menu', (ctx) => {
+    const biz = getBizBySlug(db, ctx.params.slug);
+    if (!biz) throw new HttpError(404, 'This salon could not be found.');
+    const menu = loadMenu(db, biz.id), today = nowIn(biz.timezone).date, cur = (c) => new Intl.NumberFormat('en-AU', { style: 'currency', currency: biz.currency, minimumFractionDigits: c % 100 ? 2 : 0 }).format(c / 100);
+    const svc = (x) => ({ id: x.id, name: x.name, description: x.description, price: priceRange(x), duration: durationRange(x), variants: x.variants.map((v) => ({ id: v.id, name: v.name, price_cents: v.price_cents, duration_min: v.duration_min })) });
+    const groups = [...menu.categories, { id: null, name: 'More' }].map((c) => ({ name: c.name, services: menu.services.filter((x) => (x.category_id ?? null) === c.id).map(svc) })).filter((g) => g.services.length);
+    return {
+      business: biz.business, address: biz.address, phone: biz.phone, currency: biz.currency, bot_name: biz.bot_name, brand_color: biz.brand_color, hours: parseHours(biz.hours),
+      groups,
+      bundles: menu.bundles.map((b) => ({ id: b.id, name: b.name, description: b.description, price_cents: b.price_cents, duration_min: b.duration_min, saving_cents: bundleSavings(menu, b), includes: b.service_ids.map((sid) => menu.services.find((x) => x.id === sid)?.name).filter(Boolean) })),
+      specials: menu.specials.filter((sp) => !sp.ends_on || sp.ends_on >= today).map((sp) => ({ id: sp.id, name: sp.name, description: sp.description, text: describeSpecial(menu, sp, cur), members_only: sp.members_only, running_today: specialRuns(sp, today) })),
+      plans: menu.plans.map((p) => ({ id: p.id, name: p.name, description: p.description, price_cents: p.price_cents, discount_pct: p.discount_pct })),
+    };
   }, { auth: false });
 
   route('POST', '/api/public/:slug/chat', (ctx) => {
@@ -337,6 +485,7 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
       const outcome = r.outcome && OUTCOME_RANK[r.outcome] > OUTCOME_RANK[conv.outcome] ? r.outcome : conv.outcome;
       db.prepare(`UPDATE conversations SET state = ?, outcome = ?, customer_name = ?, customer_phone = ?, updated_at = datetime('now') WHERE id = ?`).run(
         JSON.stringify(r.state), outcome, r.customer?.name || conv.customer_name, r.customer?.phone || conv.customer_phone, conv.id);
+      if (r.outcome === 'booked' || r.outcome === 'cancelled') setImmediate(() => kickTexts(biz.id));
       return { token: conv.token, replies: r.replies, quick: r.quick };
     });
   }, { auth: false });
@@ -350,6 +499,11 @@ export function createApp(db, { publicDir = resolve('public'), limits = {} } = {
       body: await readFile(join(publicDir, 'chat.html')),
       headers: { 'X-Frame-Options': null, 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors *; base-uri 'self'; form-action 'self'" },
     };
+  }, { auth: false });
+
+  route('GET', '/menu/:slug', async (ctx) => {
+    if (!getBizBySlug(db, ctx.params.slug)) throw new HttpError(404, 'This salon could not be found.');
+    ctx.raw = { type: 'text/html; charset=utf-8', body: await readFile(join(publicDir, 'menu.html')), headers: {} };
   }, { auth: false });
 
   // ======================= request pipeline =======================

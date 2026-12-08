@@ -13,9 +13,10 @@ export const isOpenNow = (biz, now) => {
 };
 
 /** People who can perform this service. If a salon has no staff set up, it's a single anonymous chair. */
-export function eligibleStaff(allStaff, mapping, service, preferId = null) {
+export function eligibleStaff(allStaff, mapping, serviceIds, preferId = null) {
   if (!allStaff.length) return [{ id: null, name: '' }];
-  let list = allStaff.filter((s) => s.active && (!mapping.has(s.id) || mapping.get(s.id).has(service.id)));
+  const need = [].concat(serviceIds);
+  let list = allStaff.filter((s) => s.active && (!mapping.has(s.id) || need.every((id) => mapping.get(s.id).has(id))));
   if (preferId) list = list.filter((s) => s.id === preferId);
   return list;
 }

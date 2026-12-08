@@ -82,16 +82,16 @@ test('login rate limiting, auth required, JSON-only writes, origin check', async
 test('services, staff and FAQ CRUD with validation', async () => {
   const c = await owner();
   const svcs = (await c.get('/api/services')).data.services;
-  assert.equal(svcs.length, 6);
+  assert.equal(svcs.length, 21);
   assert.equal((await c.post('/api/services', { name: '', duration_min: 30, price_cents: 100 })).status, 400);
   assert.equal((await c.post('/api/services', { name: 'X', duration_min: 2, price_cents: 100 })).status, 400);
   assert.equal((await c.post('/api/services', { name: 'X', duration_min: 30, price_cents: -5 })).status, 400);
-  const made = (await c.post('/api/services', { name: 'Fringe Trim', duration_min: 15, price_cents: 1500 })).data.service;
-  assert.equal((await c.put(`/api/services/${made.id}`, { name: 'Fringe Trim+', duration_min: 20, price_cents: 1800 })).data.service.price_cents, 1800);
+  const made = (await c.post('/api/services', { name: 'Fringe Trim', duration_min: 15, price_cents: 1500 })).data.services.find((x) => x.name === 'Fringe Trim');
+  assert.equal((await c.put(`/api/services/${made.id}`, { name: 'Fringe Trim+', duration_min: 20, price_cents: 1800 })).data.services.find((x) => x.id === made.id).price_cents, 1800);
   assert.equal((await c.del(`/api/services/${made.id}`)).status, 200);
 
   const staff = (await c.get('/api/staff')).data.staff;
-  assert.deepEqual(staff.map((s) => s.name).sort(), ['Alex', 'Jo', 'Sam']);
+  assert.deepEqual(staff.map((s) => s.name).sort(), ['Alex', 'Jo', 'Mia', 'Sam']);
   const added = (await c.post('/api/staff', { name: 'Kit', service_ids: [svcs[0].id] })).data.staff.find((s) => s.name === 'Kit');
   assert.deepEqual(added.service_ids, [svcs[0].id]);
   assert.equal((await c.put(`/api/staff/${added.id}`, { name: 'Kit', service_ids: [] })).status, 400, 'must pick services or all');
@@ -163,7 +163,7 @@ test('two customers cannot take the same slot (API level)', async () => {
   const book = async () => {
     const x = customer(c.slug);
     await x.say('');
-    await x.say('book a colour wednesday at 10am');
+    await x.say('book a medium colour wednesday at 10am');
     await x.say('Name Here'); await x.say('0411 000 000');
     return x.say('yes');
   };
@@ -174,7 +174,7 @@ test('two customers cannot take the same slot (API level)', async () => {
   const all = (await c.get('/api/bookings?from=2026-06-17&to=2026-06-17')).data.bookings.filter((x) => x.service_id === svc.id);
   assert.equal(all.length, 1);
   // Jo (only colourist) is booked; a manual booking must also be refused unless forced
-  const manual = { service_id: svc.id, date: '2026-06-17', time: '10:00', name: 'Walk In' };
+  const manual = { service_id: svc.id, variant_id: svc.variants[1].id, date: '2026-06-17', time: '10:00', name: 'Walk In' };
   assert.equal((await c.post('/api/bookings', manual)).status, 409);
   assert.equal((await c.post('/api/bookings', { ...manual, force: true })).status, 201);
 });
@@ -182,9 +182,9 @@ test('two customers cannot take the same slot (API level)', async () => {
 test('owner can create/complete/cancel bookings and see availability; data is isolated', async () => {
   const a = await owner(), b = await owner();
   const svc = (await a.get('/api/services')).data.services.find((s) => s.name === "Men's Cut");
-  const slots = (await a.get(`/api/availability?service_id=${svc.id}&date=2026-06-16`)).data.slots;
+  const slots = (await a.post('/api/availability', { service_id: svc.id, date: '2026-06-16' })).data.slots;
   assert.ok(slots.length > 5);
-  assert.equal((await a.get(`/api/availability?service_id=${svc.id}&date=2026-06-15`)).data.slots.length, 0, 'closed Mondays');
+  assert.equal((await a.post('/api/availability', { service_id: svc.id, date: '2026-06-15' })).data.slots.length, 0, 'closed Mondays');
   const made = (await a.post('/api/bookings', { service_id: svc.id, date: '2026-06-16', time: slots[0].time, name: 'Pat', phone: '0400 000 000' })).data.booking;
   assert.equal(made.source, 'manual');
   assert.equal((await a.patch(`/api/bookings/${made.id}`, { status: 'completed' })).data.booking.status, 'completed');
@@ -193,7 +193,7 @@ test('owner can create/complete/cancel bookings and see availability; data is is
   // isolation
   assert.equal((await b.get('/api/bookings')).data.bookings.length, 0);
   assert.equal((await b.patch(`/api/bookings/${made.id}`, { status: 'completed' })).status, 404);
-  assert.equal((await b.post('/api/bookings', { service_id: svc.id, date: '2026-06-16', time: '10:00', name: 'X' })).status, 404);
+  assert.equal((await b.post('/api/bookings', { service_id: svc.id, date: '2026-06-16', time: '10:00', name: 'X' })).status, 400, "another salon's service cannot be booked");
   assert.equal((await b.del(`/api/services/${svc.id}`)).status, 404);
 });
 
@@ -293,4 +293,83 @@ test('static pages and path traversal', async () => {
   for (const p of ['/', '/app', '/chat.css', '/widget.js']) { const r = await fetch(base + p); assert.ok([200, 404].includes(r.status)); }
   assert.equal((await fetch(base + '/..%2f..%2fpackage.json')).status, 404);
   assert.equal((await fetch(base + '/%2e%2e/package.json')).status, 404);
+});
+
+test('menu management: categories, services with options, bundles, specials, memberships', async () => {
+  const c = await owner(), other = await owner();
+  let menu = (await c.get('/api/menu')).data;
+  assert.equal(menu.categories.length, 6); assert.equal(menu.bundles.length, 4); assert.equal(menu.plans.length, 1);
+  // category + service with options (updated in place so ids stay stable)
+  menu = (await c.post('/api/categories', { name: 'Barbering' })).data;
+  const cat = menu.categories.find((x) => x.name === 'Barbering');
+  assert.equal((await c.post('/api/categories', { name: ' ' })).status, 400);
+  menu = (await c.post('/api/services', { name: 'Skin Fade', category_id: cat.id, variants: [{ name: 'Standard', duration_min: 30, price_cents: 4500 }, { name: 'With beard', duration_min: 45, price_cents: 6500 }] })).data;
+  const fade = menu.services.find((x) => x.name === 'Skin Fade');
+  assert.equal(fade.variants.length, 2); assert.equal(fade.price_cents, 4500, 'base price = cheapest option'); assert.equal(fade.duration_min, 30);
+  const keepId = fade.variants[0].id;
+  menu = (await c.put(`/api/services/${fade.id}`, { name: 'Skin Fade', category_id: cat.id, variants: [{ id: keepId, name: 'Standard', duration_min: 30, price_cents: 4800 }] })).data;
+  const fade2 = menu.services.find((x) => x.id === fade.id);
+  assert.deepEqual(fade2.variants.map((v) => [v.id, v.price_cents]), [[keepId, 4800]]);
+  assert.equal((await c.post('/api/services', { name: 'Bad', variants: [{ name: 'X', duration_min: 1, price_cents: 5 }] })).status, 400);
+  assert.equal((await other.post('/api/services', { name: 'Steal', category_id: cat.id, duration_min: 30, price_cents: 100 })).status, 404, 'cannot use another salon\'s category');
+  // bundles
+  const [a, b] = menu.services.filter((x) => ['Manicure', 'Pedicure'].includes(x.name));
+  assert.equal((await c.post('/api/bundles', { name: 'Solo', price_cents: 100, duration_min: 30, service_ids: [a.id] })).status, 400, 'a bundle needs two services');
+  assert.equal((await other.post('/api/bundles', { name: 'Steal', price_cents: 100, duration_min: 30, service_ids: [a.id, b.id] })).status, 404);
+  menu = (await c.post('/api/bundles', { name: 'Spa Hands & Feet', price_cents: 8500, duration_min: 105, service_ids: [a.id, b.id] })).data;
+  assert.equal(menu.bundles.length, 5);
+  // specials
+  assert.equal((await c.post('/api/specials', { name: 'Bad', kind: 'percent', value: 150 })).status, 400);
+  assert.equal((await c.post('/api/specials', { name: 'Bad', kind: 'percent', value: 10, starts_on: '2026-07-02', ends_on: '2026-07-01' })).status, 400);
+  assert.equal((await c.post('/api/specials', { name: 'Bad', kind: 'percent', value: 10, weekdays: ['funday'] })).status, 400);
+  menu = (await c.post('/api/specials', { name: 'Nail Fridays', kind: 'fixed', value: 500, applies_to: 'category', target_id: menu.categories.find((x) => x.name === 'Nails').id, weekdays: ['fri'] })).data;
+  assert.equal(menu.specials.find((x) => x.name === 'Nail Fridays').weekdays, 'fri');
+  // memberships
+  const plan = menu.plans[0];
+  assert.equal((await c.post('/api/members', { plan_id: plan.id, name: 'Priya', phone: '12' })).status, 400);
+  const members = (await c.post('/api/members', { plan_id: plan.id, name: 'Priya', phone: '0412 345 678' })).data.members;
+  assert.equal(members.length, 1); assert.equal(members[0].plan_name, 'Glow Club');
+  const q = (await c.post('/api/quote', { items: [{ type: 'service', id: menu.services.find((x) => x.name === "Men's Cut").id }], date: '2026-06-18', phone: '0412 345 678' })).data.quote;
+  assert.equal(q.total_cents, 4050, 'member price shown in the quote');
+  assert.equal((await other.put(`/api/members/${members[0].id}`, { plan_id: plan.id, name: 'X', phone: '0412 345 678' })).status, 404);
+  assert.equal((await c.del(`/api/categories/${cat.id}`)).status, 200);
+});
+
+test('public menu page data: services, options, bundle savings, running specials, plans', async () => {
+  const c = await owner();
+  const r = await customerGet(`/api/public/${c.slug}/menu`);
+  assert.equal(r.status, 200);
+  const hair = r.data.groups.find((g) => g.name === 'Hair');
+  assert.ok(hair.services.find((s) => s.name === 'Hair Spa').variants.length === 3);
+  const wax = r.data.bundles.find((x) => x.name.startsWith('Arms'));
+  assert.equal(wax.saving_cents, 2000); assert.deepEqual(wax.includes.sort(), ['Arms Wax', 'Legs Wax', 'Underarm Wax']);
+  assert.ok(r.data.specials.some((s) => /15% off Waxing on Tue/.test(s.text)));
+  assert.equal(r.data.plans[0].name, 'Glow Club');
+  assert.equal((await customerGet('/api/public/nope/menu')).status, 404);
+  const page = await fetch(`${base}/menu/${c.slug}`);
+  assert.equal(page.status, 200); assert.match(await page.text(), /<html/);
+  assert.equal((await fetch(`${base}/menu/nope`)).status, 404);
+});
+async function customerGet(path) { const res = await fetch(base + path); return { status: res.status, data: await res.json() }; }
+
+test('texts: confirmations land in the outbox, are simulated, and a test text works', async () => {
+  const c = await owner();
+  const x = customer(c.slug);
+  await x.say('');
+  await x.say('book a mens cut wednesday at 11am'); await x.say('Dev Patel'); await x.say('0412 345 678');
+  const done = await x.say('yes');
+  assert.match(done.replies.join(' '), /texting a confirmation/);
+  await new Promise((r) => setTimeout(r, 50)); // the confirmation is sent right after booking
+  const out = (await c.get('/api/outbox')).data;
+  assert.equal(out.provider, 'simulated');
+  const conf = out.messages.find((m) => m.kind === 'confirmation');
+  assert.equal(conf.status, 'simulated'); assert.equal(conf.to_phone, '+61412345678'); assert.match(conf.body, /Men's Cut/);
+  assert.equal(out.messages.find((m) => m.kind === 'reminder').status, 'queued', 'the reminder waits for the morning of the appointment');
+  assert.equal((await c.post('/api/outbox/test', { phone: 'nope' })).status, 400);
+  assert.equal((await c.post('/api/outbox/test', { phone: '0400 111 222' })).data.processed, 1);
+  assert.equal((await c.patch('/api/business', { name: 'Sam', business: 'S', bot_name: 'Posy', reminder_time: '25:00' })).status, 400);
+  const s = (await c.patch('/api/business', { name: 'Sam', business: 'S', bot_name: 'Posy', sms_enabled: false, reminder_time: '07:30', sms_sender: 'My Salon!' })).data.user;
+  assert.equal(s.sms_enabled, false); assert.equal(s.reminder_time, '07:30'); assert.equal(s.sms_sender, 'My Salon');
+  const other = await owner();
+  assert.equal((await other.get('/api/outbox')).data.messages.length, 0, 'texts are private to each salon');
 });
