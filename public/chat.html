@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <title>Chat</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/chat.css">
+</head>
+<body>
+  <div class="chat" id="chat">
+    <header class="top">
+      <div class="avatar" id="avatar" aria-hidden="true">P</div>
+      <div class="who"><b id="biz">&nbsp;</b><span id="sub">&nbsp;</span></div>
+    </header>
+    <main class="log" id="log" aria-live="polite" aria-label="Conversation"></main>
+    <div class="quick" id="quick"></div>
+    <form class="composer" id="form" autocomplete="off">
+      <input id="input" type="text" maxlength="500" placeholder="Type a message&hellip;" aria-label="Your message" enterkeyhint="send">
+      <button type="submit" id="send" aria-label="Send"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+    </form>
+    <p class="foot">Powered by <a href="/" target="_blank" rel="noopener">Postern</a></p>
+  </div>
+  <script src="/chat.js"></script>
+</body>
+</html>
